@@ -1,22 +1,20 @@
 # CineMassacre
 
-Client-side mod for SPT 5.0.0 and EFT 1.3.5.1.48982. After a bullet-caused
-kill attributed to the local player, it triggers a configurable slow-motion
-camera sequence and optionally focuses on the NPC. It does not modify or
-recalculate damage.
+Client-side mod for SPT 5.0.0 and EFT 1.3.5.1.48982. After an NPC kill
+attributed to the local player by a bullet, grenade fragment, explosion, or
+thermobaric explosion, it triggers a configurable slow-motion sequence and
+optionally focuses on the NPC. Explosion damage from other sources can also
+trigger it when attributed to the local player. It does not modify or
+recalculate damage. Explosion kills focus near the NPC rather than on a
+specific impact point.
 
-Version 0.3.0 was tested in-game. The camera option in version 0.4.0 has been
-compiled, but still needs to be tested in a raid.
+The expanded damage detection has not yet been verified in a raid.
 
 ## Installation
 
 With the game closed, place `CineMassacre.dll` in
-`BepInEx\plugins\CineMassacre\` inside the SPT installation. Delete the old
-`BepInEx\plugins\ImpactCam` folder if applicable. The configuration is
+`BepInEx\plugins\CineMassacre\` inside the SPT installation. The configuration is
 generated at `BepInEx\config\com.ameisin.cinemassacre.cfg`.
-
-CineMassacre 0.3.0 settings are preserved. Impact Cam settings are not
-automatically migrated from `com.copilot.impactcam.cfg`.
 
 ## Configuration
 
@@ -55,9 +53,10 @@ distribute game dependencies. Test changes in a separate SPT development
 installation and keep a copy of the profile.
 
 The included tests cover the transition curve, not the IL2CPP patches or
-in-game behavior. Test both camera modes, cancellation, audio, proximity
-filtering, and restoration of time and physics. Mods that control the camera,
-audio, pausing, or physics may interfere.
+in-game behavior. Test bullet, grenade blast, and grenade fragment kills,
+including kills by other actors, in both camera modes. Also test cancellation,
+audio, proximity filtering, and restoration of time and physics. Mods that
+control the camera, audio, pausing, or physics may interfere.
 
 The log is at `BepInEx\LogOutput.log`; search for `CineMassacre` or
 `Lethal impact sequence started`.

@@ -91,10 +91,17 @@ public sealed class KillPatch : ModulePatch
 
     internal static void StartForKill(Player victim, IPlayer aggressor, DamageInfo damageInfo, EDamageType lethalDamageType)
     {
+        const EDamageType supportedDamage = EDamageType.Bullet | EDamageType.GrenadeFragment |
+            EDamageType.Explosion | EDamageType.ThermobaricExplosion;
         if (Plugin.Enabled.Value && victim != null && victim.IsAI && aggressor != null &&
             aggressor.IsYourPlayer && damageInfo != null &&
-            (lethalDamageType & EDamageType.Bullet) != 0)
-            ImpactController.Current?.TryStart(victim, damageInfo.HitPoint);
+            (lethalDamageType & supportedDamage) != 0)
+        {
+            var hitPoint = (lethalDamageType & (EDamageType.Explosion | EDamageType.ThermobaricExplosion)) != 0
+                ? victim.transform.position + Vector3.up
+                : damageInfo.HitPoint;
+            ImpactController.Current?.TryStart(victim, hitPoint);
+        }
     }
 }
 
