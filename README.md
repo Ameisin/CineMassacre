@@ -8,8 +8,6 @@ trigger it when attributed to the local player. It does not modify or
 recalculate damage. Explosion kills focus near the NPC rather than on a
 specific impact point.
 
-The expanded damage detection has not yet been verified in a raid.
-
 ## Installation
 
 With the game closed, place `CineMassacre.dll` in
