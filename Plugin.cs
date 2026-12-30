@@ -13,7 +13,7 @@ using UnityEngine;
 
 namespace com.ameisin.cinemassacre;
 
-[BepInPlugin("com.ameisin.cinemassacre", "CineMassacre", "0.4.0")]
+[BepInPlugin("com.ameisin.cinemassacre", "CineMassacre", "0.5.0")]
 [BepInDependency("com.sptushonka.core")]
 public sealed class Plugin : BasePlugin
 {
@@ -24,6 +24,10 @@ public sealed class Plugin : BasePlugin
     internal static ConfigEntry<float> Cooldown = null!;
     internal static ConfigEntry<float> CameraDistance = null!;
     internal static ConfigEntry<bool> CameraEnabled = null!;
+    internal static ConfigEntry<CameraView> CameraPosition = null!;
+    internal static ConfigEntry<float> CameraMinimumDistance = null!;
+    internal static ConfigEntry<bool> FollowBullet = null!;
+    internal static ConfigEntry<float> BulletImpactSeconds = null!;
     internal static ConfigEntry<bool> CheckNearbyEnemies = null!;
     internal static ConfigEntry<float> EnemyRadius = null!;
     internal static ConfigEntry<float> FadeIn = null!;
@@ -42,7 +46,20 @@ public sealed class Plugin : BasePlugin
         Cooldown = Config.Bind("General", "Cooldown seconds", 5f,
             new ConfigDescription("Minimum real seconds between sequences.", new AcceptableValueRange<float>(0f, 60f)));
         CameraDistance = Config.Bind("Camera", "Distance", 2.5f,
-            new ConfigDescription("Distance in metres from the impact.", new AcceptableValueRange<float>(0.75f, 8f)));
+            new ConfigDescription("Distance in metres from the impact, for the Impact and BehindTarget positions.",
+                new AcceptableValueRange<float>(0.75f, 8f)));
+        CameraPosition = Config.Bind("Camera", "Position", CameraView.Impact,
+            "Cinematic camera position.");
+        CameraMinimumDistance = Config.Bind("Camera", "Minimum target distance metres", 0f,
+            new ConfigDescription("The camera is used for targets at this distance or farther; closer kills only get slow motion.",
+                new AcceptableValueRange<float>(0f, 500f)));
+        FollowBullet = Config.Bind("Bullet camera", "Follow bullet", false,
+            "Experimental: replay the bullet path before showing the selected camera position. Requires the cinematic camera.");
+        BulletImpactSeconds = Config.Bind("Bullet camera", "Impact seconds", 2f,
+            new ConfigDescription("Real seconds the bullet camera stays on the target after the impact.",
+                new AcceptableValueRange<float>(0f, 5f)));
+
+
         CameraEnabled = Config.Bind("Camera", "Enable cinematic camera", true,
             "When disabled, lethal hits trigger slow motion without changing the camera.");
         CheckNearbyEnemies = Config.Bind("Safety", "Block near enemies", false,
@@ -62,7 +79,7 @@ public sealed class Plugin : BasePlugin
         new LocalKillPatch().Enable();
         new CameraPatch().Enable();
         ModulePatch.Summarise("CineMassacre");
-        Logger.LogInfo("CineMassacre 0.4.0 loaded. F9 cancels an active sequence.");
+        Logger.LogInfo("CineMassacre 0.5.0 loaded. F9 cancels an active sequence.");
     }
 }
 
@@ -100,7 +117,8 @@ public sealed class KillPatch : ModulePatch
             var hitPoint = (lethalDamageType & (EDamageType.Explosion | EDamageType.ThermobaricExplosion)) != 0
                 ? victim.transform.position + Vector3.up
                 : damageInfo.HitPoint;
-            ImpactController.Current?.TryStart(victim, hitPoint);
+            var bullet = (lethalDamageType & EDamageType.Bullet) != 0 ? damageInfo : null;
+            ImpactController.Current?.TryStart(victim, hitPoint, bullet);
         }
     }
 }
@@ -139,6 +157,11 @@ public sealed class ImpactController : MonoBehaviour
     private Camera? _camera;
     private Vector3 _localImpact;
     private Vector3 _viewDirection;
+    private Vector3 _eye;
+    private Vector3 _aim;
+    private CameraView _view;
+    private BulletFlight? _flight;
+    private float _flightStart;
     private Vector3 _previousLocalPosition;
     private Quaternion _previousLocalRotation;
     private readonly AudioPitch _audio = new();
@@ -156,6 +179,7 @@ public sealed class ImpactController : MonoBehaviour
     private bool _changedPhysicsMode;
     private bool _previousExternalControl;
     private bool _usingCamera;
+    private bool _thirdPerson;
     private bool _active;
 
     public ImpactController(IntPtr pointer) : base(pointer) { }
@@ -171,7 +195,7 @@ public sealed class ImpactController : MonoBehaviour
         Plugin.Logger.LogInfo("CineMassacre ready for this raid.");
     }
 
-    internal void TryStart(Player target, Vector3 hitPoint)
+    internal void TryStart(Player target, Vector3 hitPoint, DamageInfo? bullet)
     {
         if (_active || Time.realtimeSinceStartup < _nextStartTime || _world == null ||
             _world.MainPlayer == null || target == null)
@@ -197,7 +221,9 @@ public sealed class ImpactController : MonoBehaviour
             return;
         }
 
-        _usingCamera = Plugin.CameraEnabled.Value;
+        float targetDistance = Vector3.Distance(_world.MainPlayer.transform.position, target.transform.position);
+        _usingCamera = Plugin.CameraEnabled.Value &&
+            targetDistance >= Mathf.Clamp(Plugin.CameraMinimumDistance.Value, 0f, 500f);
         if (_usingCamera)
         {
             var cameraController = _world.MainPlayer.GetComponent<PlayerCameraController>();
@@ -221,6 +247,12 @@ public sealed class ImpactController : MonoBehaviour
             _target = target;
             _localImpact = target.transform.InverseTransformPoint(hitPoint);
             _viewDirection = direction.normalized;
+            _view = Plugin.CameraPosition.Value;
+            _eye = camera.transform.position;
+            var aim = Vector3.ProjectOnPlane(hitPoint - _eye, Vector3.up);
+            if (aim.sqrMagnitude < 0.01f)
+                aim = Vector3.ProjectOnPlane(camera.transform.forward, Vector3.up);
+            _aim = aim.sqrMagnitude < 0.01f ? _world.MainPlayer.transform.forward : aim.normalized;
             _previousExternalControl = cameraController.ExternalControl;
             _previousLocalPosition = camera.transform.localPosition;
             _previousLocalRotation = camera.transform.localRotation;
@@ -237,6 +269,26 @@ public sealed class ImpactController : MonoBehaviour
         _entryDuration = Mathf.Clamp(Plugin.FadeIn.Value, 0f, 5f);
         _holdDuration = Mathf.Clamp(Plugin.Duration.Value, 0.25f, 8f);
         _exitDuration = Mathf.Clamp(Plugin.FadeOut.Value, 0f, 5f);
+        _flight = null;
+        if (_usingCamera && bullet != null && Plugin.FollowBullet.Value)
+        {
+            try
+            {
+                _flight = BulletFlight.Create(_world, bullet, _eye);
+            }
+            catch (Exception exception)
+            {
+                Plugin.Logger.LogWarning($"Cannot follow the bullet: {exception}");
+            }
+        }
+        if (_flight != null)
+        {
+            // The sequence timings begin when the bullet arrives.
+            _flightStart = _startTime;
+            _startTime += _flight.Seconds;
+            _entryDuration = 0f;
+            _holdDuration += _flight.ImpactSeconds;
+        }
         _nextStartTime = _startTime + _entryDuration + _holdDuration + _exitDuration +
             Mathf.Clamp(Plugin.Cooldown.Value, 0f, 60f);
         _active = true;
@@ -247,10 +299,17 @@ public sealed class ImpactController : MonoBehaviour
                 _cameraController.ExternalControl = true;
             if (_changedPhysicsMode)
                 PhysicsExtensions.Simulation.UpdateMode = PhysicsExtensions.Simulation.UpdateModeType.FixedUpdate;
-            ApplyScale(_entryDuration <= 0f ? _slowScale : _previousScale);
+            if (_flight != null)
+                ApplyScale(FlightScale, _slowScale);
+            else
+            {
+                float initialScale = _entryDuration <= 0f ? _slowScale : _previousScale;
+                ApplyScale(initialScale, initialScale);
+            }
             if (_usingCamera && _cameraController != null)
                 UpdateCamera(_cameraController);
-            Plugin.Logger.LogInfo($"Lethal impact sequence started. Camera={_usingCamera}. Physics: unityMode={Physics.simulationMode}, " +
+            Plugin.Logger.LogInfo($"Lethal impact sequence started. Camera={_usingCamera}, view={Plugin.CameraPosition.Value}, " +
+                $"targetDistance={targetDistance:F1}, followBullet={_flight != null}. Physics: unityMode={Physics.simulationMode}, " +
                 $"gameMode={_previousPhysicsMode}, changedMode={_changedPhysicsMode}, " +
                 $"fixedStep={_previousFixedDeltaTime:F4}.");
         }
@@ -287,7 +346,7 @@ public sealed class ImpactController : MonoBehaviour
 
         try
         {
-            ApplyScale(scale);
+            ApplyScale(_flight != null && elapsed < 0f ? FlightScale : scale, scale);
         }
         catch (Exception exception)
         {
@@ -296,14 +355,17 @@ public sealed class ImpactController : MonoBehaviour
         }
     }
 
-    private void ApplyScale(float scale)
+    // Nearly freezes the world while the bullet replay is on screen.
+    private float FlightScale => Mathf.Min(_slowScale, 0.02f);
+
+    private void ApplyScale(float scale, float audioScale)
     {
         _appliedScale = scale;
         _appliedFixedDeltaTime = _previousFixedDeltaTime * (scale / _previousScale);
         Time.fixedDeltaTime = _appliedFixedDeltaTime;
         Time.timeScale = _appliedScale;
         if (Plugin.SlowAudio.Value)
-            _audio.Update(scale / _previousScale);
+            _audio.Update(audioScale / _previousScale);
         else
             _audio.Reset();
     }
@@ -339,11 +401,72 @@ public sealed class ImpactController : MonoBehaviour
         if (!_active || !_usingCamera || _cameraController != controller || _camera == null || _target == null)
             return;
 
-        var point = _target.transform.TransformPoint(_localImpact);
-        var position = point + _viewDirection * Mathf.Clamp(Plugin.CameraDistance.Value, 0.75f, 8f)
-            + Vector3.up * 0.25f;
-        _camera.transform.position = position;
-        _camera.transform.rotation = Quaternion.LookRotation(point - position, Vector3.up);
+        if (_world == null || _world.MainPlayer == null)
+            return;
+
+        try
+        {
+            var player = _world.MainPlayer.transform;
+            if (_flight != null)
+            {
+                float time = Time.realtimeSinceStartup - _flightStart;
+                if (time < _flight.Seconds + _flight.ImpactSeconds)
+                {
+                    _flight.Apply(_camera, time, player, _target.transform);
+                    return;
+                }
+                _flight.Destroy();
+                _flight = null;
+            }
+
+            if (_view == CameraView.RightShoulder || _view == CameraView.LeftShoulderFar)
+                ShowPlayerBody();
+
+            CameraViews.Apply(_camera, _view, _target.transform.TransformPoint(_localImpact), _eye, _aim,
+                _viewDirection, Mathf.Clamp(Plugin.CameraDistance.Value, 0.75f, 8f), player, _target.transform);
+        }
+        catch (Exception exception)
+        {
+            Plugin.Logger.LogError($"Could not update impact camera: {exception}");
+            Finish();
+        }
+    }
+
+    private void ShowPlayerBody()
+    {
+        var player = _world?.MainPlayer;
+        if (_thirdPerson || player == null || _cameraController == null ||
+            player.PointOfView != EPointOfView.FirstPerson)
+            return;
+
+        _thirdPerson = true;
+        player.PointOfView = EPointOfView.ThirdPerson;
+        var body = player.PlayerBody;
+        if (body != null)
+        {
+            body.PointOfView.Value = EPointOfView.FreeCamera;
+            _cameraController.UpdatePointOfView();
+        }
+        _cameraController.ExternalControl = true;
+    }
+
+    private void RestorePointOfView()
+    {
+        if (!_thirdPerson)
+            return;
+
+        _thirdPerson = false;
+        try
+        {
+            // A dead player's point of view belongs to the game's death sequence.
+            var player = _world != null ? _world.MainPlayer : null;
+            if (player != null && player.HealthController != null && player.HealthController.IsAlive)
+                player.PointOfView = EPointOfView.FirstPerson;
+        }
+        catch (Exception exception)
+        {
+            Plugin.Logger.LogWarning($"Could not restore first person view: {exception}");
+        }
     }
 
     private void Finish()
@@ -353,6 +476,9 @@ public sealed class ImpactController : MonoBehaviour
 
         _active = false;
         _audio.Reset();
+        _flight?.Destroy();
+        _flight = null;
+        RestorePointOfView();
         if (_changedPhysicsMode &&
             PhysicsExtensions.Simulation.UpdateMode == PhysicsExtensions.Simulation.UpdateModeType.FixedUpdate)
             PhysicsExtensions.Simulation.UpdateMode = _previousPhysicsMode;
